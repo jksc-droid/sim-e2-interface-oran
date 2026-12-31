@@ -18,6 +18,11 @@
 # limitations under the License.                                             *
 #                                                                            *
 ******************************************************************************/
+// <stdexcept> must be included before e2ap_message_handler.hpp: it transitively
+// pulls in e2sim_defs.h, whose `#define min(a, b) ...` macro corrupts std::min
+// declarations inside STL headers if they are parsed after the macro is defined.
+#include <stdexcept>
+
 #include "e2ap_message_handler.hpp"
 
 //#include <iostream>
@@ -27,6 +32,12 @@
 
 
 #include <unistd.h>
+
+extern "C" {
+#include "RICcontrolRequest.h"
+#include "ProtocolIE-Field.h"
+#include "CauseRICrequest.h"
+}
 
 void e2ap_handle_sctp_data(int &socket_fd, sctp_buffer_t &data, bool xmlenc, E2Sim *e2sim)
 {
@@ -54,11 +65,28 @@ void e2ap_handle_sctp_data(int &socket_fd, sctp_buffer_t &data, bool xmlenc, E2S
   fprintf(stderr, "length of data %d\n", rval.consumed);
   fprintf(stderr, "result %d\n", rval.code);
   fprintf(stderr, "index is %d\n", index);
-  
-  fprintf(stderr, "showing xer of data\n");  
-  
+
+  // rval.code was never checked here -- a PDU that fails to decode (garbage,
+  // truncated, or simply the wrong ASN.1 shape) was still dispatched below
+  // using whatever partially-populated/zeroed `pdu` asn_decode left behind.
+  // procedureCode from such a PDU is meaningless (observed live: 0, the
+  // zero-initialized default, routed into the E2setup case) and any IE
+  // extraction downstream reads uninitialized/default fields -- e.g. a
+  // RANfunctionID of 0 for a control request that was never really
+  // addressed to RAN function 0, which then gets echoed back into a
+  // response PDU and can violate that field's ASN.1 constraints (observed
+  // live: encoding a Cause response with the resulting placeholder function
+  // ID crashed "Unable to aper encode").
+  if (rval.code != RC_OK) {
+    LOG_E("[E2AP] Failed to decode incoming PDU (code=%d, consumed=%zd) -- dropping", rval.code, rval.consumed);
+    ASN_STRUCT_FREE(asn_DEF_E2AP_PDU, pdu);
+    return;
+  }
+
+  fprintf(stderr, "showing xer of data\n");
+
   xer_fprint(stderr, &asn_DEF_E2AP_PDU, pdu);
-  
+
   int procedureCode = e2ap_asn1c_get_procedureCode(pdu);
   index = (int)pdu->present;
 
@@ -109,6 +137,29 @@ void e2ap_handle_sctp_data(int &socket_fd, sctp_buffer_t &data, bool xmlenc, E2S
 	}
       break;
       
+    case ProcedureCode_id_RICcontrol: // 4
+      switch(index)
+	{
+        case E2AP_PDU_PR_initiatingMessage: {
+          LOG_I("[E2AP] Received RIC-CONTROL-REQUEST");
+          e2ap_handle_RICControlRequest(pdu, socket_fd, e2sim);
+        }
+          break;
+
+        case E2AP_PDU_PR_successfulOutcome:
+          LOG_I("[E2AP] Received RIC-CONTROL-ACKNOWLEDGE");
+          break;
+
+        case E2AP_PDU_PR_unsuccessfulOutcome:
+          LOG_I("[E2AP] Received RIC-CONTROL-FAILURE");
+          break;
+
+        default:
+          LOG_E("[E2AP] Invalid message index=%d in E2AP-PDU", index);
+          break;
+	}
+      break;
+
     case ProcedureCode_id_RICsubscription: //RIC SUBSCRIPTION = 201
       switch(index)
 	{
@@ -280,6 +331,69 @@ void e2ap_handle_E2SeviceRequest(E2AP_PDU_t* pdu, int &socket_fd, E2Sim *e2sim) 
     LOG_I("[SCTP] Sent E2-SERVICE-UPDATE");
   } else {
     LOG_E("[SCTP] Unable to send E2-SERVICE-UPDATE to peer");
+  }
+}
+
+// Dispatches a RIC-CONTROL-REQUEST to whatever RAN Function registered a
+// callback via register_sm_callback() for its RANfunctionID. The callback
+// is responsible for decoding the E2SM-specific control header/message and
+// sending back its own RIC-CONTROL-ACKNOWLEDGE/FAILURE (same self-contained
+// pattern already used by the RIC SUBSCRIPTION callback, see
+// E2AgentApp::onSubscriptionRequest) -- SmCallback has no return value, so
+// there is no other way for it to report success/failure through this call.
+// If no RAN Function is registered for that ID, this function sends the
+// FAILURE itself (nothing else can).
+void e2ap_handle_RICControlRequest(E2AP_PDU_t* pdu, int &socket_fd, E2Sim *e2sim) {
+
+  RICcontrolRequest_t orig_req = pdu->choice.initiatingMessage->value.choice.RICcontrolRequest;
+
+  int count = orig_req.protocolIEs.list.count;
+  RICcontrolRequest_IEs_t **ies = (RICcontrolRequest_IEs_t**)orig_req.protocolIEs.list.array;
+
+  long reqRequestorId = 0, reqInstanceId = 0, funcId = -1;
+
+  for (int i = 0; i < count; i++) {
+    RICcontrolRequest_IEs_t *next_ie = ies[i];
+    switch (next_ie->value.present) {
+      case RICcontrolRequest_IEs__value_PR_RICrequestID:
+        reqRequestorId = next_ie->value.choice.RICrequestID.ricRequestorID;
+        reqInstanceId = next_ie->value.choice.RICrequestID.ricInstanceID;
+        break;
+      case RICcontrolRequest_IEs__value_PR_RANfunctionID:
+        funcId = next_ie->value.choice.RANfunctionID;
+        break;
+      default:
+        break;
+    }
+  }
+
+  SmCallback cb;
+  bool func_exists = true;
+  try {
+    cb = e2sim->get_sm_callback(funcId);
+  } catch (const std::out_of_range &e) {
+    func_exists = false;
+  }
+
+  if (func_exists) {
+    LOG_D("[E2AP] Dispatching RIC-CONTROL-REQUEST to sm_callback for funcId=%ld", funcId);
+    cb(pdu);
+  } else if (funcId < 0) {
+    // funcId stayed at its -1 sentinel: the request decoded (rval.code ==
+    // RC_OK, checked upstream in e2ap_handle_sctp_data) but genuinely had no
+    // RANfunctionID IE. RANfunctionID_t's ASN.1 range excludes negative
+    // values, so encoding a FAILURE response with this placeholder would hit
+    // the exact "Unable to aper encode" crash already fixed once for the
+    // RIC SUBSCRIPTION reject-path (see doc/fixes/2026-08-24 in Simu5G) --
+    // there's no well-formed RANfunctionID to answer with, so drop silently
+    // instead of responding with a fabricated one.
+    LOG_E("[E2AP] RIC-CONTROL-REQUEST has no RANfunctionID IE -- dropping, can't respond meaningfully");
+  } else {
+    LOG_E("[E2AP] No RAN Function with ID %ld registered for RIC CONTROL", funcId);
+    E2AP_PDU_t *fail_pdu = (E2AP_PDU_t*)calloc(1, sizeof(E2AP_PDU_t));
+    encoding::generate_e2apv1_control_failure(fail_pdu, reqRequestorId, reqInstanceId, funcId,
+                                               CauseRICrequest_ran_function_id_invalid);
+    e2sim->encode_and_send_sctp_data(fail_pdu);
   }
 }
 

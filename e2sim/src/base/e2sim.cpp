@@ -33,20 +33,18 @@
 
 using namespace std;
 
-int client_fd = 0;
-
 std::unordered_map<long, OCTET_STRING_t*> E2Sim::getRegistered_ran_functions() {
   return ran_functions_registered;
 }
 
 void E2Sim::register_subscription_callback(long func_id, SubscriptionCallback cb) {
-  fprintf(stderr,"%%%%about to register callback for subscription for func_id %d\n", func_id);
+  fprintf(stderr,"%%%%about to register callback for subscription for func_id %ld\n", func_id);
   subscription_callbacks[func_id] = cb;
-  
+
 }
 
 SubscriptionCallback E2Sim::get_subscription_callback(long func_id) {
-  fprintf(stderr, "%%%%we are getting the subscription callback for func id %d\n", func_id);
+  fprintf(stderr, "%%%%we are getting the subscription callback for func id %ld\n", func_id);
   SubscriptionCallback cb;
 
   try {
@@ -56,6 +54,23 @@ SubscriptionCallback E2Sim::get_subscription_callback(long func_id) {
   }
   return cb;
 
+}
+
+void E2Sim::register_sm_callback(long func_id, SmCallback cb) {
+  fprintf(stderr, "%%%%about to register callback for e2sm for func_id %ld\n", func_id);
+  sm_callbacks[func_id] = cb;
+}
+
+SmCallback E2Sim::get_sm_callback(long func_id) {
+  fprintf(stderr, "%%%%we are getting the e2sm callback for func id %ld\n", func_id);
+  SmCallback cb;
+
+  try {
+    cb = sm_callbacks.at(func_id);
+  } catch(const std::out_of_range& e) {
+    throw std::out_of_range("Function ID is not registered");
+  }
+  return cb;
 }
 
 void E2Sim::register_e2sm(long func_id, OCTET_STRING_t *ostr) {
@@ -102,6 +117,80 @@ void E2Sim::generate_e2apv1_subscription_response_success(E2AP_PDU *e2ap_pdu, lo
 void E2Sim::generate_e2apv1_indication_request_parameterized(E2AP_PDU *e2ap_pdu, long requestorId, long instanceId, long ranFunctionId, long actionId, long seqNum, uint8_t *ind_header_buf, int header_length, uint8_t *ind_message_buf, int message_length) {
   encoding::generate_e2apv1_indication_request_parameterized(e2ap_pdu, requestorId, instanceId, ranFunctionId, actionId, seqNum, ind_header_buf, header_length, ind_message_buf, message_length);
 
+}
+
+int E2Sim::connect_and_setup(std::string server_ip, uint16_t server_port, uint16_t local_port, std::string gnb_id, std::string plmn_id) {
+  LOG_I("Start E2 Agent (E2 Simulator)");
+
+  client_fd = sctp_start_client(server_ip.c_str(), server_port, local_port);
+  if (client_fd < 0) {
+    return client_fd;
+  }
+
+  auto *pdu_setup = (E2AP_PDU_t *) calloc(1, sizeof(E2AP_PDU));
+
+  std::vector<encoding::ran_func_info> all_funcs;
+
+  // RANfunctionOID is mandatory in the E2AP v02.00 RANfunction-Item but
+  // nothing upstream of connect_and_setup() (register_e2sm() included)
+  // carries a real one yet, so this uses the same placeholder value as
+  // run_loop() above. TODO: thread a real per-function OID through once
+  // callers need it (e.g. an overload of register_e2sm()).
+  auto *ranFunctionOIDe = (RANfunctionOID_t*)calloc(1, sizeof(RANfunctionOID_t));
+  uint8_t *oidBuf = (uint8_t*)"OID123";
+  ranFunctionOIDe->buf = (uint8_t*)calloc(1, strlen((char*)oidBuf) + 1);
+  memcpy(ranFunctionOIDe->buf, oidBuf, strlen((char*)oidBuf) + 1);
+  ranFunctionOIDe->size = strlen((char*)oidBuf);
+
+  // Loop through RAN function definitions that are registered
+  for (std::pair<long, OCTET_STRING_t*> elem : ran_functions_registered) {
+    encoding::ran_func_info next_func;
+    next_func.ranFunctionId = elem.first;
+    next_func.ranFunctionDesc = elem.second;
+    next_func.ranFunctionRev = (long)2;
+    next_func.ranFunctionOId = ranFunctionOIDe;
+    all_funcs.push_back(next_func);
+  }
+
+  generate_e2apv1_setup_request_parameterized(pdu_setup, all_funcs, (uint8_t *) gnb_id.c_str(), (uint8_t *) plmn_id.c_str());
+
+  xer_fprint(stderr, &asn_DEF_E2AP_PDU, pdu_setup);
+
+  sctp_buffer_t data_buf;
+  memset(data_buf.buffer, 0, MAX_SCTP_BUFFER);
+  data_buf.len = 0;
+
+  char error_buf[300] = {0, };
+  size_t errlen = 0;
+  asn_check_constraints(&asn_DEF_E2AP_PDU, pdu_setup, error_buf, &errlen);
+
+  auto er = asn_encode_to_buffer(nullptr, ATS_ALIGNED_BASIC_PER, &asn_DEF_E2AP_PDU, pdu_setup, data_buf.buffer, MAX_SCTP_BUFFER);
+  data_buf.len = er.encoded;
+
+  if (sctp_send_data(client_fd, data_buf) > 0) {
+    LOG_I("[SCTP] Sent E2-SETUP-REQUEST");
+  } else {
+    LOG_E("[SCTP] Unable to send E2-SETUP-REQUEST to peer");
+  }
+
+  return client_fd;
+}
+
+int E2Sim::get_client_fd() const {
+  return client_fd;
+}
+
+bool E2Sim::receive_and_dispatch() {
+  sctp_buffer_t data_buf;
+  memset(data_buf.buffer, 0, MAX_SCTP_BUFFER);
+  data_buf.len = 0;
+
+  if (sctp_receive_data(client_fd, data_buf) <= 0)
+    return false;
+
+  LOG_D("[SCTP] Received new data of size %d", data_buf.len);
+  e2ap_handle_sctp_data(client_fd, data_buf, false, this);
+  return true;
 }
 
 int E2Sim::run_loop(int argc, char* argv[]){
@@ -160,7 +249,12 @@ int E2Sim::run_loop(int argc, char* argv[]){
   }
     
   printf("about to call setup request encode\n");
-  generate_e2apv1_setup_request_parameterized(pdu_setup, all_funcs);
+  // Placeholder gnb_id/plmn_id: this blocking run_loop(argc, argv) entry point
+  // has no CLI-supplied gnb_id/plmn_id (options_t doesn't carry them), so it
+  // keeps using the same fixed values the encoder used to hardcode internally.
+  uint8_t placeholder_gnb_id[4] = {0xB5, 0xC6, 0x77, 0x88};
+  uint8_t placeholder_plmn_id[3] = {'7', '4', '7'};
+  generate_e2apv1_setup_request_parameterized(pdu_setup, all_funcs, placeholder_gnb_id, placeholder_plmn_id);
 
   printf("After generating e2setup req\n");
 

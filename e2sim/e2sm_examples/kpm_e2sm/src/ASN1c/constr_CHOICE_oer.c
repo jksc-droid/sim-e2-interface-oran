@@ -3,11 +3,8 @@
  * All rights reserved.
  * Redistribution and modifications are permitted subject to BSD license.
  */
-#ifndef ASN_DISABLE_OER_SUPPORT
-
 #include <asn_internal.h>
 #include <constr_CHOICE.h>
-#include <errno.h>
 
 /*
  * Return a standardized complex structure.
@@ -109,7 +106,7 @@ oer_fetch_tag(const void *ptr, size_t size, ber_tlv_tag_t *tag_r) {
              */
             if(val >> ((8 * sizeof(val)) - 9)) {
                 /*
-                 * We would not be able to accomodate
+                 * We would not be able to accommodate
                  * any more tag bits.
                  */
                 return -1;
@@ -162,6 +159,11 @@ CHOICE_decode_oer(const asn_codec_ctx_t *opt_codec_ctx,
      * Restore parsing context.
      */
     ctx = (asn_struct_ctx_t *)((char *)st + specs->ctx_offset);
+
+    /* Check recursion depth to prevent stack overflow */
+    if(ASN__STACK_OVERFLOW_CHECK(opt_codec_ctx))
+        RETURN(RC_FAIL);
+
     switch(ctx->phase) {
     case 0: {
         /*
@@ -331,11 +333,15 @@ CHOICE_encode_oer(const asn_TYPE_descriptor_t *td,
 
     if(!sptr) ASN__ENCODE_FAILED;
 
+    /* Check recursion depth to prevent stack overflow */
+    OER_ENCODER_RECURSION_DEPTH_INC();
+
     ASN_DEBUG("OER %s encoding as CHOICE", td->name);
 
     present = CHOICE_variant_get_presence(td, sptr);
     if(present == 0 || present > td->elements_count) {
         ASN_DEBUG("CHOICE %s member is not selected", td->name);
+        OER_ENCODER_RECURSION_DEPTH_DEC();
         ASN__ENCODE_FAILED;
     }
 
@@ -345,6 +351,7 @@ CHOICE_encode_oer(const asn_TYPE_descriptor_t *td,
             *(const void *const *)((const char *)sptr + elm->memb_offset);
         if(memb_ptr == 0) {
             /* Mandatory element absent */
+            OER_ENCODER_RECURSION_DEPTH_DEC();
             ASN__ENCODE_FAILED;
         }
     } else {
@@ -353,11 +360,13 @@ CHOICE_encode_oer(const asn_TYPE_descriptor_t *td,
 
     tag = asn_TYPE_outmost_tag(elm->type, memb_ptr, elm->tag_mode, elm->tag);
     if(tag == 0) {
+        OER_ENCODER_RECURSION_DEPTH_DEC();
         ASN__ENCODE_FAILED;
     }
 
     tag_len = oer_put_tag(tag, cb, app_key);
     if(tag_len < 0) {
+        OER_ENCODER_RECURSION_DEPTH_DEC();
         ASN__ENCODE_FAILED;
     }
 
@@ -365,7 +374,10 @@ CHOICE_encode_oer(const asn_TYPE_descriptor_t *td,
         ssize_t encoded = oer_open_type_put(elm->type,
                                elm->encoding_constraints.oer_constraints,
                                memb_ptr, cb, app_key);
-        if(encoded < 0) ASN__ENCODE_FAILED;
+        if(encoded < 0) {
+            OER_ENCODER_RECURSION_DEPTH_DEC();
+            ASN__ENCODE_FAILED;
+        }
         er.encoded = tag_len + encoded;
     } else {
         er = elm->type->op->oer_encoder(
@@ -374,7 +386,6 @@ CHOICE_encode_oer(const asn_TYPE_descriptor_t *td,
         if(er.encoded >= 0) er.encoded += tag_len;
     }
 
+    OER_ENCODER_RECURSION_DEPTH_DEC();
     return er;
 }
-
-#endif  /* ASN_DISABLE_OER_SUPPORT */

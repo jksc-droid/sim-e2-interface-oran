@@ -38,6 +38,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <cerrno>
 
 int sctp_start_server(const char *server_ip_str, const int server_port)
 {
@@ -112,7 +113,7 @@ int sctp_start_server(const char *server_ip_str, const int server_port)
   return server_fd;
 }
 
-int sctp_start_client(const char *server_ip_str, const int server_port)
+int sctp_start_client(const char *server_ip_str, const int server_port, const int client_port)
 {
   int client_fd, af;
 
@@ -130,6 +131,7 @@ int sctp_start_client(const char *server_ip_str, const int server_port)
     server4_addr.sin_family = AF_INET;
     server4_addr.sin_port   = htons(server_port);
     server_addr = (struct sockaddr*)&server4_addr;
+    af          = AF_INET;
     addr_len    = sizeof(server4_addr);
   }
   else if(inet_pton(AF_INET6, server_ip_str, &server6_addr.sin6_addr) == 1)
@@ -137,17 +139,18 @@ int sctp_start_client(const char *server_ip_str, const int server_port)
     server6_addr.sin6_family = AF_INET6;
     server6_addr.sin6_port   = htons(server_port);
     server_addr = (struct sockaddr*)&server6_addr;
+    af          = AF_INET6;
     addr_len    = sizeof(server6_addr);
   }
   else {
-    perror("inet_pton()");
-    exit(1);
+    LOG_E("inet_pton() server, error message: %s", strerror(errno));
+    return -1;
   }
 
-  if((client_fd = socket(AF_INET6, SOCK_STREAM, IPPROTO_SCTP)) == -1)
+  if((client_fd = socket(af, SOCK_STREAM, IPPROTO_SCTP)) == -1)
   {
-     perror("socket");
-     exit(1);
+     LOG_E("Socket creation, error message: %s", strerror(errno));
+     return -1;
   }
 
   // int sendbuff = 10000;
@@ -163,31 +166,52 @@ int sctp_start_client(const char *server_ip_str, const int server_port)
   //Bind before connect
   auto optval = 1;
   if( setsockopt(client_fd, SOL_SOCKET, SO_REUSEPORT, &optval, sizeof optval) != 0 ){
-    perror("setsockopt port");
-    exit(1);
+    LOG_E("setsockopt port, error message: %s", strerror(errno));
+    close(client_fd);
+    return -1;
   }
 
   if( setsockopt(client_fd, SOL_SOCKET, SO_REUSEADDR, &optval, sizeof optval) != 0 ){
-    perror("setsockopt addr");
-    exit(1);
+    LOG_E("setsockopt addr, error message: %s", strerror(errno));
+    close(client_fd);
+    return -1;
   }
 
   struct sockaddr_in6  client6_addr {};
-  client6_addr.sin6_family = AF_INET6;
-  client6_addr.sin6_port   = htons(RIC_SCTP_SRC_PORT);
-  client6_addr.sin6_addr   = in6addr_any;
+  struct sockaddr_in   client4_addr {};
+  struct sockaddr*     client_addr;
+  size_t                client_addr_len;
 
-  LOG_I("[SCTP] Binding client socket to source port %d", RIC_SCTP_SRC_PORT);
-  if(bind(client_fd, (struct sockaddr*)&client6_addr, sizeof(client6_addr)) == -1) {
-    perror("bind");
-    exit(1);
+  if(af == AF_INET)
+  {
+    client4_addr.sin_family = AF_INET;
+    client4_addr.sin_port   = htons(client_port);
+    client4_addr.sin_addr.s_addr = INADDR_ANY;
+    client_addr     = (struct sockaddr*)&client4_addr;
+    client_addr_len = sizeof(client4_addr);
+  }
+  else
+  {
+    client6_addr.sin6_family = AF_INET6;
+    client6_addr.sin6_port   = htons(client_port);
+    client6_addr.sin6_addr   = in6addr_any;
+    client_addr     = (struct sockaddr*)&client6_addr;
+    client_addr_len = sizeof(client6_addr);
+  }
+
+  LOG_I("[SCTP] Binding client socket to source port %d", client_port);
+  if(bind(client_fd, client_addr, client_addr_len) == -1) {
+    LOG_E("bind, error message: %s", strerror(errno));
+    close(client_fd);
+    return -1;
   }
   // end binding ---------------------
 
   LOG_I("[SCTP] Connecting to server at %s:%d ...", server_ip_str, server_port);
   if(connect(client_fd, server_addr, addr_len) == -1) {
-    perror("connect");
-    exit(1);
+    LOG_E("[SCTP] Connection error: %s", strerror(errno));
+    close(client_fd);
+    return -1;
   }
   assert(client_fd != 0);
 
@@ -201,7 +225,12 @@ int sctp_accept_connection(const char *server_ip_str, const int server_fd)
   LOG_I("[SCTP] Waiting for new connection...");
 
   struct sockaddr client_addr;
-  socklen_t       client_addr_size;
+  // accept()'s addrlen parameter is a value-result argument: on input it
+  // must hold the size of the buffer client_addr points to, or the kernel
+  // may reject the call with EINVAL depending on whatever garbage was on
+  // the stack (confirmed live, 2026-08-31: intermittent "accept(): Invalid
+  // argument" on an otherwise-correct connection attempt).
+  socklen_t       client_addr_size = sizeof(client_addr);
   int             client_fd;
 
   //Blocking call
@@ -280,8 +309,8 @@ int sctp_receive_data(int &socket_fd, sctp_buffer_t &data)
   
   if(recv_len == -1)
   {
-    perror("[SCTP] recv");
-    exit(1);
+    LOG_E("[SCTP] recv: %s", strerror(errno));
+    return -1;
   }
   else if (recv_len == 0)
   {

@@ -54,6 +54,11 @@ extern "C" {
 #include "RICsubsequentAction.h"  
 #include "RICtimeToWait.h"
 #include "E2nodeComponentInterfaceNG.h"
+#include "RICcontrolRequest.h"
+#include "RICcontrolAcknowledge.h"
+#include "RICcontrolFailure.h"
+#include "UnsuccessfulOutcome.h"
+#include "Cause.h"
 // #include "E2nodeComponentGNB-CU-UP-ID.h"
 // #include "E2nodeComponentID.h"
 // #include "E2nodeComponentConfigUpdate.h"
@@ -94,7 +99,28 @@ long encoding::get_function_id_from_subscription(E2AP_PDU_t *e2ap_pdu) {
 
   fprintf(stderr, "After loop, func_id is %d\n", func_id);
 
-  return func_id;  
+  return func_id;
+
+}
+
+long encoding::get_function_id_from_control_request(E2AP_PDU_t *e2ap_pdu) {
+
+  RICcontrolRequest_t orig_req =
+    e2ap_pdu->choice.initiatingMessage->value.choice.RICcontrolRequest;
+
+  int count = orig_req.protocolIEs.list.count;
+  RICcontrolRequest_IEs_t **ies = (RICcontrolRequest_IEs_t**)orig_req.protocolIEs.list.array;
+
+  long func_id = -1;
+
+  for (int i=0; i < count; i++) {
+    RICcontrolRequest_IEs_t *next_ie = ies[i];
+    if (next_ie->value.present == RICcontrolRequest_IEs__value_PR_RANfunctionID) {
+      func_id = next_ie->value.choice.RANfunctionID;
+    }
+  }
+
+  return func_id;
 
 }
 
@@ -158,23 +184,22 @@ void encoding::generate_e2apv1_service_update(E2AP_PDU_t *e2ap_pdu, std::vector<
   e2ap_pdu->choice.initiatingMessage = initiatingMessage;
 }
 
-void encoding::generate_e2apv1_setup_request_parameterized(E2AP_PDU_t *e2ap_pdu, std::vector<ran_func_info> all_funcs) {
+void encoding::generate_e2apv1_setup_request_parameterized(E2AP_PDU_t *e2ap_pdu, std::vector<ran_func_info> all_funcs,
+                                                             uint8_t *gnb_id, uint8_t *plmn_id) {
 
+  int size_gnb_id = 4; // 3GPP Specs
   BIT_STRING_t *gnb_bstring = (BIT_STRING_t*)calloc(1, sizeof(BIT_STRING_t));;
-  gnb_bstring->buf = (uint8_t*)calloc(1,4);
-  gnb_bstring->size = 4;
-  gnb_bstring->buf[0] = 0xB5;
-  gnb_bstring->buf[1] = 0xC6;
-  gnb_bstring->buf[2] = 0x77;
-  gnb_bstring->buf[3] = 0x88;
+  gnb_bstring->buf = (uint8_t*)calloc(1, size_gnb_id);
+  memcpy(gnb_bstring->buf, gnb_id, size_gnb_id);
+  gnb_bstring->size = size_gnb_id;
 
-  gnb_bstring->bits_unused = 3;
+  gnb_bstring->bits_unused = 0; // gnb_id is exactly 4 full bytes (32 bits), no padding
 
-  uint8_t *buf2 = (uint8_t *)"747";
+  int size_plmnid = 3;
   OCTET_STRING_t *plmn = (OCTET_STRING_t*)calloc(1, sizeof(OCTET_STRING_t));
-  plmn->buf = (uint8_t*)calloc(1,3);
-  memcpy(plmn->buf, buf2, 3);
-  plmn->size = 3;
+  plmn->buf = (uint8_t*)calloc(1, size_plmnid);
+  memcpy(plmn->buf, plmn_id, size_plmnid);
+  plmn->size = size_plmnid;
 
   GNB_ID_Choice_t *gnbchoice = (GNB_ID_Choice_t*)calloc(1,sizeof(GNB_ID_Choice_t));
   GNB_ID_Choice_PR pres2 = GNB_ID_Choice_PR_gnb_ID;
@@ -492,17 +517,27 @@ void encoding::generate_e2apv1_setup_response(E2AP_PDU_t *e2ap_pdu) {
   E2setupResponseIEs *resp_ies2 = (E2setupResponseIEs_t*)calloc(1, sizeof(E2setupResponseIEs_t));
   E2setupResponseIEs *resp_ies3 = (E2setupResponseIEs_t*)calloc(1, sizeof(E2setupResponseIEs_t));
 
-  uint8_t *buf = (uint8_t *)"gnb1";
+  // ric-ID is BIT STRING (SIZE(20)) -- 20 bits fit in 3 bytes with the last
+  // 4 bits unused. pLMN-Identity is OCTET STRING (SIZE(3)) (same fixed
+  // size already handled correctly in
+  // generate_e2apv1_setup_request_parameterized above). The previous
+  // placeholder values here (4-byte "gnb1"/5-byte "plmn3") violated both
+  // fixed sizes -- harmless as long as nothing ever actually PER-encoded
+  // this PDU, but asn_encode_to_buffer() rejects it once something does
+  // (confirmed live, 2026-08-31, first real caller of this function).
+  uint8_t *buf = (uint8_t*)calloc(1, 3);
+  memcpy(buf, "ric", 3);
 
   BIT_STRING_t *ricid_bstring = (BIT_STRING_t*)calloc(1,sizeof(BIT_STRING_t));
   ricid_bstring->buf = buf;
-  ricid_bstring->size = 4;
-  ricid_bstring->bits_unused = 0;
+  ricid_bstring->size = 3;
+  ricid_bstring->bits_unused = 4;
 
-  uint8_t *buf2 = (uint8_t *)"plmn3";
+  uint8_t *buf2 = (uint8_t*)calloc(1, 3);
+  memcpy(buf2, "plm", 3);
   OCTET_STRING_t *plmn = (OCTET_STRING_t*)calloc(1,sizeof(OCTET_STRING_t));
   plmn->buf = buf2;
-  plmn->size = 5;
+  plmn->size = 3;
 
   GlobalRIC_ID_t *globalricid = (GlobalRIC_ID_t*)calloc(1,sizeof(GlobalRIC_ID_t));
   globalricid->pLMN_Identity = *plmn;
@@ -649,6 +684,78 @@ void encoding::generate_e2apv1_subscription_request(E2AP_PDU *e2ap_pdu) {
 
 }
 
+void encoding::generate_e2apv1_subscription_request_parameterized(E2AP_PDU *e2ap_pdu, long reqRequestorId,
+								    long reqInstanceId, long ranFunctionId,
+								    long ricActionId, uint8_t *event_trigger_buf,
+								    int event_trigger_len, uint8_t *action_def_buf,
+								    int action_def_len) {
+
+  RICsubscriptionRequest_IEs_t *reqIdIe =
+    (RICsubscriptionRequest_IEs_t*)calloc(1, sizeof(RICsubscriptionRequest_IEs_t));
+  reqIdIe->id = ProtocolIE_ID_id_RICrequestID;
+  reqIdIe->criticality = 0;
+  reqIdIe->value.present = RICsubscriptionRequest_IEs__value_PR_RICrequestID;
+  reqIdIe->value.choice.RICrequestID.ricRequestorID = reqRequestorId;
+  reqIdIe->value.choice.RICrequestID.ricInstanceID = reqInstanceId;
+
+  RICsubscriptionRequest_IEs_t *funcIdIe =
+    (RICsubscriptionRequest_IEs_t*)calloc(1, sizeof(RICsubscriptionRequest_IEs_t));
+  funcIdIe->id = ProtocolIE_ID_id_RANfunctionID;
+  funcIdIe->criticality = 0;
+  funcIdIe->value.present = RICsubscriptionRequest_IEs__value_PR_RANfunctionID;
+  funcIdIe->value.choice.RANfunctionID = ranFunctionId;
+
+  RICaction_ToBeSetup_ItemIEs_t *actionItemIe =
+    (RICaction_ToBeSetup_ItemIEs_t*)calloc(1, sizeof(RICaction_ToBeSetup_ItemIEs_t));
+  actionItemIe->id = ProtocolIE_ID_id_RICaction_ToBeSetup_Item;
+  actionItemIe->criticality = 0;
+  actionItemIe->value.present = RICaction_ToBeSetup_ItemIEs__value_PR_RICaction_ToBeSetup_Item;
+  actionItemIe->value.choice.RICaction_ToBeSetup_Item.ricActionID = ricActionId;
+  actionItemIe->value.choice.RICaction_ToBeSetup_Item.ricActionType = RICactionType_report;
+
+  RICactionDefinition_t *actionDef = (RICactionDefinition_t*)calloc(1, sizeof(RICactionDefinition_t));
+  actionDef->buf = (uint8_t*)calloc(1, action_def_len);
+  actionDef->size = action_def_len;
+  memcpy(actionDef->buf, action_def_buf, action_def_len);
+  actionItemIe->value.choice.RICaction_ToBeSetup_Item.ricActionDefinition = actionDef;
+  // ricSubsequentAction left NULL -- OPTIONAL, and this bridge only ever
+  // subscribes report-style actions (no INSERT/POLICY subsequent-action
+  // semantics to express).
+
+  RICsubscriptionRequest_IEs_t *detailsIe =
+    (RICsubscriptionRequest_IEs_t*)calloc(1, sizeof(RICsubscriptionRequest_IEs_t));
+  detailsIe->id = ProtocolIE_ID_id_RICsubscriptionDetails;
+  detailsIe->criticality = 0;
+  detailsIe->value.present = RICsubscriptionRequest_IEs__value_PR_RICsubscriptionDetails;
+  detailsIe->value.choice.RICsubscriptionDetails.ricEventTriggerDefinition.buf =
+    (uint8_t*)calloc(1, event_trigger_len);
+  detailsIe->value.choice.RICsubscriptionDetails.ricEventTriggerDefinition.size = event_trigger_len;
+  memcpy(detailsIe->value.choice.RICsubscriptionDetails.ricEventTriggerDefinition.buf, event_trigger_buf,
+	 event_trigger_len);
+  ASN_SEQUENCE_ADD(&detailsIe->value.choice.RICsubscriptionDetails.ricAction_ToBeSetup_List.list, actionItemIe);
+
+  RICsubscriptionRequest_t *req = (RICsubscriptionRequest_t*)calloc(1, sizeof(RICsubscriptionRequest_t));
+  ASN_SEQUENCE_ADD(&req->protocolIEs.list, reqIdIe);
+  ASN_SEQUENCE_ADD(&req->protocolIEs.list, funcIdIe);
+  ASN_SEQUENCE_ADD(&req->protocolIEs.list, detailsIe);
+
+  InitiatingMessage_t *initmsg = (InitiatingMessage_t*)calloc(1, sizeof(InitiatingMessage_t));
+  initmsg->procedureCode = ProcedureCode_id_RICsubscription;
+  initmsg->criticality = 0;
+  initmsg->value.present = InitiatingMessage__value_PR_RICsubscriptionRequest;
+  initmsg->value.choice.RICsubscriptionRequest = *req;
+  if (req) free(req);
+
+  e2ap_pdu->present = E2AP_PDU_PR_initiatingMessage;
+  e2ap_pdu->choice.initiatingMessage = initmsg;
+
+  char error_buf[300] = {0, };
+  size_t errlen = 0;
+  asn_check_constraints(&asn_DEF_E2AP_PDU, e2ap_pdu, error_buf, &errlen);
+  if (errlen > 0)
+    fprintf(stderr, "generate_e2apv1_subscription_request_parameterized: constraint check failed: %s\n", error_buf);
+}
+
 void encoding::generate_e2apv1_subscription_response_success(E2AP_PDU *e2ap_pdu, long reqActionIdsAccepted[],
 						   long reqActionIdsRejected[], int accept_size, int reject_size,
 						   long reqRequestorId, long reqInstanceId) {
@@ -671,43 +778,38 @@ void encoding::generate_e2apv1_subscription_response_success(E2AP_PDU *e2ap_pdu,
   respfuncid->value.choice.RANfunctionID = (long)0;
   
 
-  RICsubscriptionResponse_IEs_t *ricactionadmitted =
-    (RICsubscriptionResponse_IEs_t*)calloc(1, sizeof(RICsubscriptionResponse_IEs_t));
-  ricactionadmitted->id = ProtocolIE_ID_id_RICactions_Admitted;
-  ricactionadmitted->criticality = 0;
-  ricactionadmitted->value.present = RICsubscriptionResponse_IEs__value_PR_RICaction_Admitted_List;
-
-  RICaction_Admitted_List_t* admlist = 
-    (RICaction_Admitted_List_t*)calloc(1,sizeof(RICaction_Admitted_List_t));
-  ricactionadmitted->value.choice.RICaction_Admitted_List = *admlist;
-  if (admlist) free(admlist);
-
-
   int numAccept = accept_size;
   int numReject = reject_size;
-
-
-  
-  for (int i=0; i < numAccept ; i++) {
-    fprintf(stderr, "in for loop i = %d\n", i);
-
-    long aid = reqActionIdsAccepted[i];
-
-    RICaction_Admitted_ItemIEs_t *admitie = (RICaction_Admitted_ItemIEs_t*)calloc(1,sizeof(RICaction_Admitted_ItemIEs_t));
-    admitie->id = ProtocolIE_ID_id_RICaction_Admitted_Item;
-    admitie->criticality = 0;
-    admitie->value.present = RICaction_Admitted_ItemIEs__value_PR_RICaction_Admitted_Item;
-    admitie->value.choice.RICaction_Admitted_Item.ricActionID = aid;
-    
-    ASN_SEQUENCE_ADD(&ricactionadmitted->value.choice.RICaction_Admitted_List.list, admitie);
-
-  }
 
   RICsubscriptionResponse_t *ricsubresp = (RICsubscriptionResponse_t*)calloc(1,sizeof(RICsubscriptionResponse_t));
   ASN_SEQUENCE_ADD(&ricsubresp->protocolIEs.list, respricreqid);
   ASN_SEQUENCE_ADD(&ricsubresp->protocolIEs.list, respfuncid);
-  ASN_SEQUENCE_ADD(&ricsubresp->protocolIEs.list, ricactionadmitted);
-  
+
+  // RICaction-Admitted-List is SIZE(1..16) in the E2AP ASN.1 -- an empty
+  // list is not a legal encoding (aper_encode rejects it and the caller
+  // crashes downstream). Per E2AP semantics, when nothing was admitted the
+  // whole IE is simply omitted from protocolIEs, not sent empty.
+  if (numAccept > 0) {
+    RICsubscriptionResponse_IEs_t *ricactionadmitted =
+      (RICsubscriptionResponse_IEs_t*)calloc(1, sizeof(RICsubscriptionResponse_IEs_t));
+    ricactionadmitted->id = ProtocolIE_ID_id_RICactions_Admitted;
+    ricactionadmitted->criticality = 0;
+    ricactionadmitted->value.present = RICsubscriptionResponse_IEs__value_PR_RICaction_Admitted_List;
+
+    for (int i=0; i < numAccept ; i++) {
+      long aid = reqActionIdsAccepted[i];
+
+      RICaction_Admitted_ItemIEs_t *admitie = (RICaction_Admitted_ItemIEs_t*)calloc(1,sizeof(RICaction_Admitted_ItemIEs_t));
+      admitie->id = ProtocolIE_ID_id_RICaction_Admitted_Item;
+      admitie->criticality = 0;
+      admitie->value.present = RICaction_Admitted_ItemIEs__value_PR_RICaction_Admitted_Item;
+      admitie->value.choice.RICaction_Admitted_Item.ricActionID = aid;
+
+      ASN_SEQUENCE_ADD(&ricactionadmitted->value.choice.RICaction_Admitted_List.list, admitie);
+    }
+
+    ASN_SEQUENCE_ADD(&ricsubresp->protocolIEs.list, ricactionadmitted);
+  }
 
   if (numReject > 0) {
 
@@ -716,25 +818,28 @@ void encoding::generate_e2apv1_subscription_response_success(E2AP_PDU *e2ap_pdu,
     ricactionrejected->id = ProtocolIE_ID_id_RICactions_NotAdmitted;
     ricactionrejected->criticality = 0;
     ricactionrejected->value.present = RICsubscriptionResponse_IEs__value_PR_RICaction_NotAdmitted_List;
-    
-    RICaction_NotAdmitted_List_t* rejectlist = 
-      (RICaction_NotAdmitted_List_t*)calloc(1,sizeof(RICaction_NotAdmitted_List_t));
-    ricactionadmitted->value.choice.RICaction_NotAdmitted_List = *rejectlist;
-    
+
     for (int i=0; i < numReject; i++) {
-      fprintf(stderr, "in for loop i = %d\n", i);
-      
       long aid = reqActionIdsRejected[i];
-      
+
       RICaction_NotAdmitted_ItemIEs_t *noadmitie = (RICaction_NotAdmitted_ItemIEs_t*)calloc(1,sizeof(RICaction_NotAdmitted_ItemIEs_t));
       noadmitie->id = ProtocolIE_ID_id_RICaction_NotAdmitted_Item;
       noadmitie->criticality = 0;
       noadmitie->value.present = RICaction_NotAdmitted_ItemIEs__value_PR_RICaction_NotAdmitted_Item;
       noadmitie->value.choice.RICaction_NotAdmitted_Item.ricActionID = aid;
-      
+      // cause is mandatory (not OPTIONAL) in RICaction-NotAdmitted-Item --
+      // leaving it zeroed means an invalid CHOICE (present=NOTHING), which
+      // aper_encode legitimately refuses to encode ("Unable to aper
+      // encode"), crashing the caller. action-not-supported is the
+      // closest fit for "couldn't decode/don't support this ActionDefinition".
+      noadmitie->value.choice.RICaction_NotAdmitted_Item.cause.present = Cause_PR_ricRequest;
+      noadmitie->value.choice.RICaction_NotAdmitted_Item.cause.choice.ricRequest =
+          CauseRICrequest_action_not_supported;
+
       ASN_SEQUENCE_ADD(&ricactionrejected->value.choice.RICaction_NotAdmitted_List.list, noadmitie);
-      ASN_SEQUENCE_ADD(&ricsubresp->protocolIEs.list, ricactionrejected);      
     }
+
+    ASN_SEQUENCE_ADD(&ricsubresp->protocolIEs.list, ricactionrejected);
   }
 
 
@@ -764,6 +869,171 @@ void encoding::generate_e2apv1_subscription_response_success(E2AP_PDU *e2ap_pdu,
   printf("done printing xer of subscription response\n");  
 
   
+}
+
+void encoding::generate_e2apv1_control_request_parameterized(E2AP_PDU *e2ap_pdu,
+							       long reqRequestorId,
+							       long reqInstanceId,
+							       long ranFunctionId,
+							       uint8_t *ctrl_header_buf,
+							       int header_length,
+							       uint8_t *ctrl_message_buf,
+							       int message_length,
+							       bool has_ack_request,
+							       long ack_request) {
+
+  RICcontrolRequest_IEs_t *reqIdIe =
+    (RICcontrolRequest_IEs_t*)calloc(1, sizeof(RICcontrolRequest_IEs_t));
+  reqIdIe->id = ProtocolIE_ID_id_RICrequestID;
+  reqIdIe->criticality = 0;
+  reqIdIe->value.present = RICcontrolRequest_IEs__value_PR_RICrequestID;
+  reqIdIe->value.choice.RICrequestID.ricRequestorID = reqRequestorId;
+  reqIdIe->value.choice.RICrequestID.ricInstanceID = reqInstanceId;
+
+  RICcontrolRequest_IEs_t *funcIdIe =
+    (RICcontrolRequest_IEs_t*)calloc(1, sizeof(RICcontrolRequest_IEs_t));
+  funcIdIe->id = ProtocolIE_ID_id_RANfunctionID;
+  funcIdIe->criticality = 0;
+  funcIdIe->value.present = RICcontrolRequest_IEs__value_PR_RANfunctionID;
+  funcIdIe->value.choice.RANfunctionID = ranFunctionId;
+
+  RICcontrolRequest_IEs_t *headerIe =
+    (RICcontrolRequest_IEs_t*)calloc(1, sizeof(RICcontrolRequest_IEs_t));
+  headerIe->id = ProtocolIE_ID_id_RICcontrolHeader;
+  headerIe->criticality = 0;
+  headerIe->value.present = RICcontrolRequest_IEs__value_PR_RICcontrolHeader;
+  headerIe->value.choice.RICcontrolHeader.buf = (uint8_t*)calloc(1, header_length);
+  headerIe->value.choice.RICcontrolHeader.size = header_length;
+  memcpy(headerIe->value.choice.RICcontrolHeader.buf, ctrl_header_buf, header_length);
+
+  RICcontrolRequest_IEs_t *messageIe =
+    (RICcontrolRequest_IEs_t*)calloc(1, sizeof(RICcontrolRequest_IEs_t));
+  messageIe->id = ProtocolIE_ID_id_RICcontrolMessage;
+  messageIe->criticality = 0;
+  messageIe->value.present = RICcontrolRequest_IEs__value_PR_RICcontrolMessage;
+  messageIe->value.choice.RICcontrolMessage.buf = (uint8_t*)calloc(1, message_length);
+  messageIe->value.choice.RICcontrolMessage.size = message_length;
+  memcpy(messageIe->value.choice.RICcontrolMessage.buf, ctrl_message_buf, message_length);
+
+  RICcontrolRequest_t *req = (RICcontrolRequest_t*)calloc(1, sizeof(RICcontrolRequest_t));
+  ASN_SEQUENCE_ADD(&req->protocolIEs.list, reqIdIe);
+  ASN_SEQUENCE_ADD(&req->protocolIEs.list, funcIdIe);
+  ASN_SEQUENCE_ADD(&req->protocolIEs.list, headerIe);
+  ASN_SEQUENCE_ADD(&req->protocolIEs.list, messageIe);
+
+  if (has_ack_request) {
+    RICcontrolRequest_IEs_t *ackIe =
+      (RICcontrolRequest_IEs_t*)calloc(1, sizeof(RICcontrolRequest_IEs_t));
+    ackIe->id = ProtocolIE_ID_id_RICcontrolAckRequest;
+    ackIe->criticality = 0;
+    ackIe->value.present = RICcontrolRequest_IEs__value_PR_RICcontrolAckRequest;
+    ackIe->value.choice.RICcontrolAckRequest = ack_request;
+    ASN_SEQUENCE_ADD(&req->protocolIEs.list, ackIe);
+  }
+
+  InitiatingMessage_t *initmsg = (InitiatingMessage_t*)calloc(1, sizeof(InitiatingMessage_t));
+  initmsg->procedureCode = ProcedureCode_id_RICcontrol;
+  initmsg->criticality = 0;
+  initmsg->value.present = InitiatingMessage__value_PR_RICcontrolRequest;
+  initmsg->value.choice.RICcontrolRequest = *req;
+  if (req) free(req);
+
+  e2ap_pdu->present = E2AP_PDU_PR_initiatingMessage;
+  e2ap_pdu->choice.initiatingMessage = initmsg;
+
+  char error_buf[300] = {0, };
+  size_t errlen = 0;
+  asn_check_constraints(&asn_DEF_E2AP_PDU, e2ap_pdu, error_buf, &errlen);
+  if (errlen > 0)
+    fprintf(stderr, "generate_e2apv1_control_request_parameterized: constraint check failed: %s\n", error_buf);
+}
+
+void encoding::generate_e2apv1_control_acknowledge(E2AP_PDU *e2ap_pdu, long reqRequestorId, long reqInstanceId, long ranFunctionId) {
+
+  RICcontrolAcknowledge_IEs_t *reqIdIe =
+    (RICcontrolAcknowledge_IEs_t*)calloc(1, sizeof(RICcontrolAcknowledge_IEs_t));
+  reqIdIe->id = ProtocolIE_ID_id_RICrequestID;
+  reqIdIe->criticality = 0;
+  reqIdIe->value.present = RICcontrolAcknowledge_IEs__value_PR_RICrequestID;
+  reqIdIe->value.choice.RICrequestID.ricRequestorID = reqRequestorId;
+  reqIdIe->value.choice.RICrequestID.ricInstanceID = reqInstanceId;
+
+  RICcontrolAcknowledge_IEs_t *funcIdIe =
+    (RICcontrolAcknowledge_IEs_t*)calloc(1, sizeof(RICcontrolAcknowledge_IEs_t));
+  funcIdIe->id = ProtocolIE_ID_id_RANfunctionID;
+  funcIdIe->criticality = 0;
+  funcIdIe->value.present = RICcontrolAcknowledge_IEs__value_PR_RANfunctionID;
+  funcIdIe->value.choice.RANfunctionID = ranFunctionId;
+
+  RICcontrolAcknowledge_t *ack = (RICcontrolAcknowledge_t*)calloc(1, sizeof(RICcontrolAcknowledge_t));
+  ASN_SEQUENCE_ADD(&ack->protocolIEs.list, reqIdIe);
+  ASN_SEQUENCE_ADD(&ack->protocolIEs.list, funcIdIe);
+
+  SuccessfulOutcome_t *successOutcome = (SuccessfulOutcome_t*)calloc(1, sizeof(SuccessfulOutcome_t));
+  successOutcome->procedureCode = ProcedureCode_id_RICcontrol;
+  successOutcome->criticality = 0;
+  successOutcome->value.present = SuccessfulOutcome__value_PR_RICcontrolAcknowledge;
+  successOutcome->value.choice.RICcontrolAcknowledge = *ack;
+  if (ack) free(ack);
+
+  e2ap_pdu->present = E2AP_PDU_PR_successfulOutcome;
+  e2ap_pdu->choice.successfulOutcome = successOutcome;
+
+  char error_buf[300] = {0, };
+  size_t errlen = 0;
+  asn_check_constraints(&asn_DEF_E2AP_PDU, e2ap_pdu, error_buf, &errlen);
+  if (errlen > 0)
+    fprintf(stderr, "generate_e2apv1_control_acknowledge: constraint check failed: %s\n", error_buf);
+}
+
+void encoding::generate_e2apv1_control_failure(E2AP_PDU *e2ap_pdu, long reqRequestorId, long reqInstanceId, long ranFunctionId, long cause) {
+
+  RICcontrolFailure_IEs_t *reqIdIe =
+    (RICcontrolFailure_IEs_t*)calloc(1, sizeof(RICcontrolFailure_IEs_t));
+  reqIdIe->id = ProtocolIE_ID_id_RICrequestID;
+  reqIdIe->criticality = 0;
+  reqIdIe->value.present = RICcontrolFailure_IEs__value_PR_RICrequestID;
+  reqIdIe->value.choice.RICrequestID.ricRequestorID = reqRequestorId;
+  reqIdIe->value.choice.RICrequestID.ricInstanceID = reqInstanceId;
+
+  RICcontrolFailure_IEs_t *funcIdIe =
+    (RICcontrolFailure_IEs_t*)calloc(1, sizeof(RICcontrolFailure_IEs_t));
+  funcIdIe->id = ProtocolIE_ID_id_RANfunctionID;
+  funcIdIe->criticality = 0;
+  funcIdIe->value.present = RICcontrolFailure_IEs__value_PR_RANfunctionID;
+  funcIdIe->value.choice.RANfunctionID = ranFunctionId;
+
+  // Cause is mandatory (not OPTIONAL) -- leaving it zeroed means an invalid
+  // CHOICE (present=NOTHING), which aper_encode refuses to encode (same
+  // lesson as the RICaction-NotAdmitted-Item.cause fix above).
+  RICcontrolFailure_IEs_t *causeIe =
+    (RICcontrolFailure_IEs_t*)calloc(1, sizeof(RICcontrolFailure_IEs_t));
+  causeIe->id = ProtocolIE_ID_id_Cause;
+  causeIe->criticality = 0;
+  causeIe->value.present = RICcontrolFailure_IEs__value_PR_Cause;
+  causeIe->value.choice.Cause.present = Cause_PR_ricRequest;
+  causeIe->value.choice.Cause.choice.ricRequest = cause;
+
+  RICcontrolFailure_t *fail = (RICcontrolFailure_t*)calloc(1, sizeof(RICcontrolFailure_t));
+  ASN_SEQUENCE_ADD(&fail->protocolIEs.list, reqIdIe);
+  ASN_SEQUENCE_ADD(&fail->protocolIEs.list, funcIdIe);
+  ASN_SEQUENCE_ADD(&fail->protocolIEs.list, causeIe);
+
+  UnsuccessfulOutcome_t *unsuccessfulOutcome = (UnsuccessfulOutcome_t*)calloc(1, sizeof(UnsuccessfulOutcome_t));
+  unsuccessfulOutcome->procedureCode = ProcedureCode_id_RICcontrol;
+  unsuccessfulOutcome->criticality = 0;
+  unsuccessfulOutcome->value.present = UnsuccessfulOutcome__value_PR_RICcontrolFailure;
+  unsuccessfulOutcome->value.choice.RICcontrolFailure = *fail;
+  if (fail) free(fail);
+
+  e2ap_pdu->present = E2AP_PDU_PR_unsuccessfulOutcome;
+  e2ap_pdu->choice.unsuccessfulOutcome = unsuccessfulOutcome;
+
+  char error_buf[300] = {0, };
+  size_t errlen = 0;
+  asn_check_constraints(&asn_DEF_E2AP_PDU, e2ap_pdu, error_buf, &errlen);
+  if (errlen > 0)
+    fprintf(stderr, "generate_e2apv1_control_failure: constraint check failed: %s\n", error_buf);
 }
 
 void encoding::generate_e2apv1_subscription_response(E2AP_PDU *e2ap_pdu, E2AP_PDU *sub_req_pdu) {

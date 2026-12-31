@@ -1,0 +1,7 @@
+test_rc_roundtrip
+test_control_request_e2ap_roundtrip
+fake_ric_control_client
+qos_scheduler_xapp
+encode_control_request_cli
+encode_style2_control_request_cli
+encode_drb_control_request_cli
